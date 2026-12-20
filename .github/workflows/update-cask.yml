@@ -1,0 +1,130 @@
+name: Update Homebrew Cask
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force re-hashing even if version matches"
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    - cron: "0 */5 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  update-cask:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tap repository
+        uses: actions/checkout@v4
+
+      - name: Update cask version and SHA256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: Yi0027/HearThru
+          CASK_PATH: Casks/hearthru.rb
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+
+          echo "Fetching latest release from $REPO..."
+          RELEASE_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/releases")
+
+          # Prefer the latest non-draft, non-prerelease tag; fallback to first non-draft.
+          LATEST_TAG=$(echo "$RELEASE_JSON" | jq -r '[.[] | select(.draft == false and .prerelease == false)] | .[0].tag_name // empty')
+          if [ -z "$LATEST_TAG" ]; then
+            LATEST_TAG=$(echo "$RELEASE_JSON" | jq -r '[.[] | select(.draft == false)] | .[0].tag_name // empty')
+          fi
+
+          if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "null" ]; then
+            echo "No valid release found"
+            exit 1
+          fi
+
+          VERSION="${LATEST_TAG#v}"
+          echo "Latest release tag: $LATEST_TAG (version: $VERSION)"
+
+          CURRENT_VERSION=$(grep -m1 '^[[:space:]]*version ' "$CASK_PATH" | sed -E 's/.*"([^"]+)".*/\1/' || true)
+          echo "Current cask version: ${CURRENT_VERSION:-unknown}"
+
+          if [ "$CURRENT_VERSION" = "$VERSION" ] && [ "$FORCE" != "true" ]; then
+            echo "Already up to date ($VERSION)"
+            exit 0
+          fi
+
+          ARM_ASSET="HearThru-${VERSION}-AppleSilicon-arm64.dmg"
+          INTEL_ASSET="HearThru-${VERSION}-Intel-x86_64.dmg"
+
+          ARM_URL="https://github.com/$REPO/releases/download/$LATEST_TAG/$ARM_ASSET"
+          INTEL_URL="https://github.com/$REPO/releases/download/$LATEST_TAG/$INTEL_ASSET"
+
+          echo "Downloading $ARM_ASSET..."
+          curl -fsSL "$ARM_URL" -o /tmp/arm.dmg
+          SHA256_ARM=$(sha256sum /tmp/arm.dmg | awk '{print $1}')
+          echo "ARM SHA256: $SHA256_ARM"
+
+          echo "Downloading $INTEL_ASSET..."
+          curl -fsSL "$INTEL_URL" -o /tmp/intel.dmg
+          SHA256_INTEL=$(sha256sum /tmp/intel.dmg | awk '{print $1}')
+          echo "Intel SHA256: $SHA256_INTEL"
+
+          rm -f /tmp/arm.dmg /tmp/intel.dmg
+
+          echo "Rewriting cask file: $CASK_PATH"
+          cat <<EOF > "$CASK_PATH"
+          cask "hearthru" do
+            arch arm: "AppleSilicon-arm64", intel: "Intel-x86_64"
+
+            version "$VERSION"
+            sha256 arm:   "$SHA256_ARM",
+                   intel: "$SHA256_INTEL"
+
+            url "https://github.com/$REPO/releases/download/v#{version}/HearThru-#{version}-#{arch}.dmg"
+            name "HearThru"
+            desc "Real-time ambient microphone pass-through for macOS with ANE noise reduction"
+            homepage "https://github.com/$REPO"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            depends_on macos: ">= :sonoma"
+
+            app "HearThru.app"
+
+            postflight do
+              system_command "/usr/bin/xattr",
+                             args: ["-cr", "#{appdir}/HearThru.app"],
+                             must_succeed: false
+            end
+
+            zap trash: [
+              "~/Library/Application Support/HearThru",
+              "~/Library/Preferences/com.hearthru.app.plist",
+            ]
+          end
+          EOF
+
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c "$CASK_PATH"
+          fi
+
+          echo "Updated cask content:"
+          cat "$CASK_PATH"
+
+          if git diff --quiet "$CASK_PATH"; then
+            echo "No changes to commit"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add "$CASK_PATH"
+            git commit -m "Auto-update HearThru to $VERSION"
+            git push origin main
+          fi
